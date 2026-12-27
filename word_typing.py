@@ -35,7 +35,7 @@ def typed_key(char: str, document) -> str:
     return char
 
 
-def type_in_word(word) -> int:
+def type_in_word(word, keyboard=None) -> int:
     if not word.Visible or word.Documents.Count == 0:
         print("Открой документ в Word, поставь курсор и запусти программу ещё раз.")
         return 1
@@ -51,10 +51,23 @@ def type_in_word(word) -> int:
     def same_window() -> bool:
         return word.Visible and word.Documents.Count > 0 and word.ActiveWindow.Hwnd == handle
 
-    # Диапазон привязан к исходному документу даже при переключении окон.
-    cursor = window.Selection.Range
-    cursor.Collapse(WD_COLLAPSE_END)
-    print("Идёт набор в Word. Для остановки нажми Ctrl+C в этом окне.")
+    if keyboard is not None:
+        print("За 15 секунд переключись в исходный документ Word и отпусти клавиши.")
+        for _ in range(60):
+            if keyboard.ready(handle):
+                break
+            time.sleep(0.25)
+        else:
+            print("Нет фокуса в редакторе Word. Набор не начался.")
+            return 1
+
+        print("Идёт набор с клавиатуры. Для остановки переключись в другое окно.")
+    else:
+        # Фоновый режим привязан к исходному диапазону документа.
+        cursor = window.Selection.Range
+        cursor.Collapse(WD_COLLAPSE_END)
+        print("Идёт набор в Word. Для остановки нажми Ctrl+C в этом окне.")
+
     spaces_until_pause = random.randint(8, 16)
     while True:
         interval = random.uniform(0.21, 0.25)
@@ -62,19 +75,34 @@ def type_in_word(word) -> int:
             if not same_window():
                 print("Исходное окно Word закрыто или сменилось. Набор остановлен.")
                 return 0
+            if keyboard is not None:
+                cursor = window.Selection.Range
+                if cursor.Start != cursor.End:
+                    print("В Word выделен текст. Набор остановлен.")
+                    return 1
+
             key = typed_key(char, document)
-            cursor.InsertAfter(key)
-            if key != char:
-                try:
-                    time.sleep(random.uniform(0.35, 0.75))
-                finally:
-                    # Исправляем только свою букву, в том числе при Ctrl+C.
-                    if cursor.Text == key:
-                        cursor.Text = char
-                if not same_window():
+            if keyboard is not None and key == char and char != "\r":
+                if not keyboard.send(handle, char):
                     return 0
-            cursor.Collapse(WD_COLLAPSE_END)
-            cursor.Select()
+            else:
+                # Переносы и исправления адресуем только Word, без Enter и Backspace.
+                if keyboard is not None and not keyboard.ready(handle):
+                    return 0
+                cursor.InsertAfter(key)
+                if key != char:
+                    try:
+                        time.sleep(random.uniform(0.35, 0.75))
+                    finally:
+                        # Исправляем только свою букву, в том числе при Ctrl+C.
+                        if cursor.Text == key:
+                            cursor.Text = char
+                    if not same_window():
+                        return 0
+                if keyboard is not None and not keyboard.ready(handle):
+                    return 0
+                cursor.Collapse(WD_COLLAPSE_END)
+                cursor.Select()
             if char == " ":
                 spaces_until_pause -= 1
             if spaces_until_pause == 0:
@@ -105,10 +133,17 @@ def main() -> int:
         return 1
 
     try:
+        if "--keyboard" in sys.argv[1:]:
+            from word_keyboard import WordKeyboard
+
+            return type_in_word(word, WordKeyboard())
         return type_in_word(word)
     except KeyboardInterrupt:
         print("\nНабор остановлен.")
         return 0
+    except OSError as error:
+        print(f"Набор остановлен. {error}")
+        return 1
     except com_error as error:
         print(f"Набор остановлен. Word или документ недоступен (код {error.hresult}).")
         return 1

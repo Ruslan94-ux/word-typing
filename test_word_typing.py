@@ -1,4 +1,6 @@
+import ctypes
 import random
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -29,6 +31,150 @@ class WordTypingTests(unittest.TestCase):
         self.enterContext(patch("builtins.print"))
         self.sleep = self.enterContext(patch("word_typing.time.sleep"))
         self.sleep.side_effect = KeyboardInterrupt
+
+    def keyboard_mode(self):
+        self.enterContext(patch.object(sys, "argv", ["word_typing.py", "--keyboard"]))
+        self.enterContext(patch("word_typing.TYPO_CHANCE", 0))
+        self.cursor.Start = self.cursor.End = 7
+        api = Mock()
+        self.enterContext(patch.object(ctypes, "WinDLL", return_value=api, create=True))
+
+        def thread_info(thread, pointer):
+            self.assertEqual(thread, 0)
+            info = pointer._obj
+            self.assertEqual(info.cbSize, 72 if ctypes.sizeof(ctypes.c_void_p) == 8 else 48)
+            info.hwndActive = 100
+            info.hwndFocus = 101
+            return 1
+
+        def class_name(handle, buffer, size):
+            self.assertEqual(handle, 101)
+            buffer.value = "_WwG"
+            return len(buffer.value)
+
+        api.GetGUIThreadInfo.side_effect = thread_info
+        api.GetClassNameW.side_effect = class_name
+        api.GetAsyncKeyState.return_value = 0
+        api.GetForegroundWindow.return_value = 100
+        api.SendInput.return_value = 2
+        return api
+
+    def test_keyboard_sends_unicode_key_down_and_up(self):
+        api = self.keyboard_mode()
+        with patch("word_typing.paragraph", return_value="Я"):
+            self.assertEqual(word_typing.main(), 0)
+        api.SendInput.assert_called_once()
+        count, events, size = api.SendInput.call_args.args
+        self.assertEqual(count, 2)
+        self.assertEqual(size, 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28)
+        offset = 8 if size == 40 else 4
+        for event, flags in zip(events, (0x04, 0x06)):
+            data = bytes(event)
+            self.assertEqual(int.from_bytes(data[:4], "little"), 1)
+            self.assertEqual(data[offset:offset + 4], bytes(2) + "Я".encode("utf-16-le"))
+            self.assertEqual(int.from_bytes(data[offset + 4:offset + 8], "little"), flags)
+        self.cursor.InsertAfter.assert_not_called()
+
+    def test_keyboard_waits_for_word_then_stops_on_alt_tab(self):
+        api = self.keyboard_mode()
+        api.GetForegroundWindow.return_value = 200
+
+        def switch_windows(_):
+            api.GetForegroundWindow.return_value = 200 if api.SendInput.called else 100
+            if self.sleep.call_count > 2:
+                self.fail("Набор продолжился после смены окна")
+
+        self.sleep.side_effect = switch_windows
+        with patch("word_typing.paragraph", return_value="Я."):
+            self.assertEqual(word_typing.main(), 0)
+        api.SendInput.assert_called_once()
+        self.cursor.InsertAfter.assert_not_called()
+
+    def test_keyboard_stops_if_word_never_gains_focus(self):
+        api = self.keyboard_mode()
+        api.GetForegroundWindow.return_value = 999
+        self.sleep.side_effect = [None] * 61 + [KeyboardInterrupt]
+        self.assertEqual(word_typing.main(), 1)
+        api.SendInput.assert_not_called()
+        self.cursor.InsertAfter.assert_not_called()
+
+    def test_keyboard_stops_on_selection(self):
+        api = self.keyboard_mode()
+        self.cursor.End = 11
+        self.assertEqual(word_typing.main(), 1)
+        api.SendInput.assert_not_called()
+        self.cursor.InsertAfter.assert_not_called()
+
+    def test_keyboard_rechecks_focus_immediately_before_send(self):
+        api = self.keyboard_mode()
+
+        def open_find_box(char, document):
+            def find_box(handle, buffer, size):
+                buffer.value = "Edit"
+                return 4
+
+            api.GetClassNameW.side_effect = find_box
+            return char
+
+        with patch("word_typing.typed_key", side_effect=open_find_box):
+            self.assertEqual(word_typing.main(), 0)
+        api.SendInput.assert_not_called()
+        self.cursor.InsertAfter.assert_not_called()
+
+    def test_keyboard_stops_before_typo_if_focus_has_changed(self):
+        api = self.keyboard_mode()
+
+        def leave_word(char, document):
+            api.GetForegroundWindow.return_value = 200
+            return "ы"
+
+        with patch("word_typing.paragraph", return_value="ф"), patch(
+            "word_typing.typed_key", side_effect=leave_word
+        ):
+            self.assertEqual(word_typing.main(), 0)
+        api.SendInput.assert_not_called()
+        self.cursor.InsertAfter.assert_not_called()
+
+    def test_keyboard_stops_on_another_document(self):
+        api = self.keyboard_mode()
+        self.sleep.side_effect = [None, KeyboardInterrupt]
+
+        def switch_document(*args):
+            self.word.ActiveWindow = Mock(Hwnd=200)
+            return 2
+
+        api.SendInput.side_effect = switch_document
+        self.assertEqual(word_typing.main(), 0)
+        api.SendInput.assert_called_once()
+        self.cursor.InsertAfter.assert_not_called()
+
+    def test_keyboard_stops_if_modifier_is_down(self):
+        api = self.keyboard_mode()
+        api.GetAsyncKeyState.side_effect = lambda vk: -32768 if vk == 0x11 else 0
+        self.sleep.side_effect = [None] * 61 + [KeyboardInterrupt]
+        self.assertEqual(word_typing.main(), 1)
+        api.SendInput.assert_not_called()
+        self.cursor.InsertAfter.assert_not_called()
+
+    def test_keyboard_never_issues_enter_or_backspace(self):
+        api = self.keyboard_mode()
+        self.sleep.side_effect = [None, None, None, KeyboardInterrupt]
+        self.cursor.Text = "ы"
+        with patch("word_typing.paragraph", return_value="ф\rЯ"), patch(
+            "word_typing.typed_key", side_effect=["ы", "\r", "Я"]
+        ):
+            self.assertEqual(word_typing.main(), 0)
+        self.assertEqual(self.cursor.InsertAfter.call_args_list, [call("ы"), call("\r")])
+        self.assertEqual(self.cursor.Text, "ф")
+        api.SendInput.assert_called_once()
+
+    def test_keyboard_fails_on_blocked_or_partial_input(self):
+        api = self.keyboard_mode()
+        for sent in (0, 1):
+            with self.subTest(sent=sent):
+                api.SendInput.return_value = sent
+                self.assertEqual(word_typing.main(), 1)
+        self.cursor.InsertAfter.assert_not_called()
 
     def test_word_not_running(self):
         self.connect.side_effect = ComError
